@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block title %}Бронирования · {{ departure.tour.name }} — Попути{% endblock %}
+{% block content %}
+<section class="bookings-wrap organizer-wrap">
+  <a class="back-link" href="{% url 'tours:departures' departure.tour_id %}">← Выезды</a>
+  <div class="section-heading"><h1>Бронирования выезда</h1></div>
+  <p>{{ departure.tour.name }} · <time datetime="{{ departure.starts_at|date:'c' }}">{{ departure.starts_at|date:'j E Y' }}</time></p>
+  <section data-departure-occupancy aria-label="Заполненность группы">
+    <dl class="organizer-stats">
+      <div><dt>Вместимость</dt><dd data-capacity>{{ departure.capacity }}</dd></div>
+      <div><dt>Занято</dt><dd data-occupied>{{ departure.reserved_seats }}</dd></div>
+      <div><dt>Свободно</dt><dd data-available>{{ departure.available_seats }}</dd></div>
+    </dl>
+  </section>
+  {% if bookings %}
+    <div class="organizer-table" role="region" aria-label="Список бронирований" tabindex="0">
+      <table>
+        <thead><tr><th scope="col">Номер</th><th scope="col">Путешественник</th><th scope="col">Мест</th><th scope="col">Состояние</th></tr></thead>
+        <tbody>
+          {% for booking in bookings %}
+            <tr data-booking-code="{{ booking.code }}">
+              <th scope="row">{{ booking.code }}</th>
+              <td data-traveler>{{ booking.user.display_name }}</td>
+              <td data-seats>{{ booking.seats }}</td>
+              <td data-status><span class="status-badge{% if booking.status == 'cancelled' %} cancelled{% endif %}">{{ booking.get_status_display }}</span></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state"><h2>У выезда пока нет бронирований</h2></div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -3,7 +3,8 @@ from behave import given, then, when, use_step_matcher
 from django.contrib.auth import get_user_model
 from django.urls import reverse
 
-from tests.support import body, make_user, personal_bookings
+from tests.catalog_html import parse_html
+from tests.support import make_user, personal_bookings
 
 use_step_matcher("re")
 
@@ -42,6 +43,10 @@ def registered_successfully(context):
     assert context.response.status_code == 302
     assert get_user_model().objects.filter(username=context.attempt_username).exists()
     assert get_user_model().objects.count() == context.users_before_registration + 1
+    response = context.client.get(context.response.url)
+    assert response.status_code == 200
+    notices = parse_html(response).find(css_class="success")
+    assert any("Аккаунт создан" in notice.text for notice in notices)
 
 
 @then("список его бронирований доступен и пуст")
@@ -52,10 +57,19 @@ def empty_personal_bookings(context):
 
 def assert_form_error(context, field, code):
     assert context.response.status_code == 200
-    errors = context.response.context["form"].errors.as_data()
+    form = context.response.context["form"]
+    errors = form.errors.as_data()
     assert field in errors, errors
-    assert code in [error.code for error in errors[field]], errors[field]
-    assert context.response.context["form"].errors[field][0] in body(context.response)
+    expected_messages = [message for error in errors[field] if error.code == code for message in error.messages]
+    assert expected_messages, errors[field]
+    fields = parse_html(context.response).find(css_class="form-field")
+    field_id = form[field].id_for_label
+    matching_fields = [container for container in fields if any(
+        label.attributes.get("for") == field_id for label in container.find("label")
+    )]
+    assert len(matching_fields) == 1, f"Поле {field} не найдено в форме регистрации."
+    alerts = matching_fields[0].find(css_class="field-error")
+    assert all(any(message in alert.text for alert in alerts) for message in expected_messages)
 
 
 @then("посетитель видит сообщение о занятом логине")

@@ -9,13 +9,17 @@ sys.path.insert(0, str(ROOT))
 
 
 def main():
+    if not __debug__:
+        print("Запустите тесты без -O и PYTHONOPTIMIZE, чтобы выполнялись проверки assert.")
+        return 2
+
     try:
         from behave.__main__ import run_behave
         from behave.configuration import Configuration
     except ModuleNotFoundError as error:
         if error.name != "behave":
             raise
-        print("Установите зависимости тестов из tests/requirements.txt.")
+        print("Установите зависимости проекта и тестов командой uv sync --locked.")
         return 2
 
     # Пути в аргументах и пути из .feature считаются от корня проекта.

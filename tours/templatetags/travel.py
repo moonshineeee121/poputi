@@ -7,7 +7,10 @@ register = template.Library()
 def rubles(value):
     if value is None:
         return "—"
-    number = f"{value:,.0f}".replace(",", "\u00a0")
+    whole, cents = f"{value:,.2f}".split(".")
+    number = whole.replace(",", "\u00a0")
+    if cents != "00":
+        number = f"{number},{cents}"
     return f"{number} ₽"
 
 

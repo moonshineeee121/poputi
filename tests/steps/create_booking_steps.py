@@ -1,5 +1,5 @@
-"""Шаги features/bookings/create_booking.feature: сервис и транзакции PostgreSQL."""
-from uuid import uuid4
+"""Шаги бронирования через веб-форму и проверка гонки в PostgreSQL."""
+from uuid import UUID, uuid4
 
 from behave import given, then, when, use_step_matcher
 from django.urls import reverse
@@ -7,9 +7,10 @@ from django.urls import reverse
 from bookings.models import Booking
 from bookings.services import BookingError, create_booking
 from tours.models import Departure
+from tests.catalog_html import Element, parse_html
 from tests.support import (
-    arrange_free, assert_inventory, concurrent_calls, make_booking, make_departure,
-    make_tour, personal_bookings,
+    arrange_free, assert_booking_visible, assert_inventory, concurrent_calls,
+    make_booking, make_departure, make_tour, personal_bookings,
 )
 
 use_step_matcher("re")
@@ -62,39 +63,68 @@ def no_previous_booking(context, label):
     assert not Booking.objects.filter(user=context.user, departure=context.departures[label]).exists()
 
 
-def attempt_booking(context, label, seats, key=None):
-    context.error = None
-    context.last_booking = None
+def booking_form(context, trip):
+    page = context.client.get(trip.tour.get_absolute_url(), {"departure": trip.pk})
+    assert page.status_code == 200
+    form, = parse_html(page).find("form", attribute="data-booking-form")
+    assert form.attributes["method"].lower() == "post"
+    assert any(field.attributes.get("name") == "seats" for field in form.find("input"))
+    assert any(
+        button.attributes.get("type", "submit") == "submit"
+        and "disabled" not in button.attributes
+        and "Забронировать" in button.text
+        for button in form.find("button")
+    )
+    request_key, = [
+        child.attributes["value"] for child in form.children
+        if isinstance(child, Element) and child.tag == "input" and child.attributes.get("name") == "request_key"
+    ]
+    return form.attributes["action"], UUID(request_key)
+
+
+def attempt_booking(context, label, seats, *, from_form=False, key=None):
+    trip = context.departures[label]
+    target = reverse("bookings:create", args=[trip.pk])
+    if from_form:
+        action, key = booking_form(context, trip)
+        assert action == target, f"Форма должна бронировать выезд {label}."
+        target = action
     context.request_key = key or uuid4()
-    try:
-        context.last_booking = create_booking(
-            user=context.user, departure_id=context.departures[label].pk,
-            seats=seats, request_key=context.request_key,
-        )
-    except BookingError as error:
-        context.error = error
+    context.booking_ids_before_post = set(context.user.bookings.values_list("pk", flat=True))
+    context.response = context.client.post(
+        target, {"seats": seats, "request_key": str(context.request_key)}, follow=True,
+    )
+    context.last_booking = Booking.objects.filter(user=context.user, request_key=context.request_key).first()
+
+
+def confirmation(context):
+    booking = context.last_booking
+    assert booking is not None and booking.status == Booking.Status.CONFIRMED
+    assert_booking_visible(context.response, booking)
+    return booking
 
 
 @given(r'Анна получила подтверждённую бронь на (?P<seats>\d+) места по запросу при (?P<free>\d+) свободных местах на выезде "(?P<label>[^"]+)"')
 def initial_request(context, seats, free, label):
     arrange_free(context, label, free)
-    attempt_booking(context, label, int(seats))
-    assert context.error is None
-    context.original_booking_pk = context.last_booking.pk
+    attempt_booking(context, label, seats, from_form=True)
+    context.original_booking_pk = confirmation(context).pk
 
 
-@when(r'Анна (?:бронирует|пытается забронировать|создаёт новую отдельную бронь на) (?P<seats>\d+) мест[ао]? на выезд "(?P<label>[^"]+)"')
+@when(r'Анна (?:бронирует|создаёт новую отдельную бронь на) (?P<seats>\d+) мест[ао]? на выезд "(?P<label>[^"]+)"')
 def reserve(context, seats, label):
-    attempt_booking(context, label, int(seats))
+    attempt_booking(context, label, seats, from_form=True)
+    confirmation(context)
+
+
+@when(r'Анна пытается забронировать (?P<seats>\d+) мест[ао]? на выезд "(?P<label>[^"]+)"')
+def attempt_reservation(context, seats, label):
+    attempt_booking(context, label, seats)
 
 
 @when(r'Анна запрашивает количество мест "(?P<value>[^"]*)" на выезд "(?P<label>[^"]+)"')
 def invalid_quantity(context, value, label):
-    try:
-        seats = int(value)
-    except ValueError:
-        seats = value
-    attempt_booking(context, label, seats)
+    attempt_booking(context, label, value, from_form=True)
 
 
 @when(r'посетитель пытается забронировать (?P<seats>\d+) места на выезд "(?P<label>[^"]+)"')
@@ -118,18 +148,14 @@ def simultaneous_booking(context, label):
     context.results = concurrent_calls([
         lambda user=user: create_booking(user=user, departure_id=trip.pk, seats=1, request_key=uuid4())
         for user in context.travelers
-    ])
+    ], departure_id=trip.pk)
 
 
 @then(r'Анна получает подтверждённую бронь на (?P<seats>\d+) места на выезд "(?P<label>[^"]+)"')
 def confirmed_booking(context, seats, label):
-    assert context.error is None, context.error
     booking = context.last_booking
-    booking.refresh_from_db()
     assert booking.status == "confirmed" and booking.seats == int(seats)
     assert booking.user_id == context.user.pk and booking.departure_id == context.departures[label].pk
-    response, rows = personal_bookings(context)
-    assert booking.pk in [row.pk for row in rows]
 
 
 @then(r'на выезде "(?P<label>[^"]+)" (?:остаётся|по-прежнему свободно|свободно(?: ровно)?) (?P<free>\d+) (?:свободн[а-я]+ )?мест[ао]?')
@@ -139,34 +165,50 @@ def remaining_places(context, label, free):
 
 @then("Анна получает отказ из-за нехватки мест")
 def insufficient_places(context):
-    assert isinstance(context.error, BookingError) and context.error.code == "capacity", context.error
+    assert context.response.status_code == 400
+    panel, = parse_html(context.response).find("aside", css_class="booking-panel")
+    assert "Недостаточно мест" in panel.text
 
 
 @then("Анна получает отказ из-за недоступности бронирования этого выезда")
 def unavailable_departure(context):
-    assert isinstance(context.error, BookingError) and context.error.code == "unavailable", context.error
+    assert context.response.status_code in (400, 409)
+    page, = parse_html(context.response).find("main")
+    assert "Бронирование этого выезда закрыто" in page.text
+    assert context.last_booking is None
 
 
 @then("Анна получает отказ из-за начала выезда")
 def already_started(context):
-    assert isinstance(context.error, BookingError) and context.error.code == "started", context.error
+    if context.response.redirect_chain:
+        assert context.response.redirect_chain == [(reverse("bookings:mine"), 302)]
+        messages = parse_html(context.response).find("div", css_class="error")
+        assert any("Отменить бронь можно только до начала выезда" in message.text for message in messages)
+    else:
+        assert context.response.status_code in (400, 409)
+        page, = parse_html(context.response).find("main")
+        assert "Выезд уже начался. Выберите другие даты" in page.text
 
 
 @then("Анна видит требование указать целое положительное количество мест")
 def quantity_error(context):
-    assert isinstance(context.error, BookingError) and context.error.code == "quantity", context.error
+    assert context.response.status_code == 400
+    form, = parse_html(context.response).find("form", attribute="data-booking-form")
+    assert "Укажите целое положительное количество мест" in form.text
+    assert context.response.context["booking_form"].has_error("seats")
 
 
 @then("подтверждённая бронь по этому запросу отсутствует в её списке броней")
 def no_new_booking(context):
-    assert not Booking.objects.filter(user=context.user, request_key=context.request_key).exists()
+    assert context.last_booking is None
+    _, rows = personal_bookings(context)
+    assert {booking.pk for booking in rows} == context.booking_ids_before_post
+    assert set(context.user.bookings.values_list("pk", flat=True)) == context.booking_ids_before_post
 
 
 @then("Анна получает сведения о той же подтверждённой брони")
 def same_booking(context):
-    assert context.error is None
-    assert context.last_booking.pk == context.original_booking_pk
-    assert context.last_booking.status == "confirmed"
+    assert confirmation(context).pk == context.original_booking_pk
 
 
 @then(r'в её списке присутствует ровно 1 бронь на выезд "(?P<label>[^"]+)" на (?P<seats>\d+) места')
@@ -174,6 +216,7 @@ def one_booking(context, label, seats):
     response, rows = personal_bookings(context)
     rows = [row for row in rows if row.departure_id == context.departures[label].pk]
     assert len(rows) == 1 and rows[0].seats == int(seats)
+    assert_booking_visible(response, rows[0])
 
 
 @then(r'в её списке присутствуют 2 подтверждённые брони на выезд "(?P<label>[^"]+)" суммарно на (?P<seats>\d+) места')
@@ -181,6 +224,8 @@ def two_bookings(context, label, seats):
     response, rows = personal_bookings(context)
     rows = [row for row in rows if row.departure_id == context.departures[label].pk and row.status == "confirmed"]
     assert len(rows) == 2 and sum(row.seats for row in rows) == int(seats)
+    for row in rows:
+        assert_booking_visible(response, row)
 
 
 @then("ровно один из пользователей получает подтверждённую бронь на 1 место")

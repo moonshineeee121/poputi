@@ -1,6 +1,7 @@
 """Шаги features/tours/view_departure_bookings.feature: доступ только владельцу."""
 from behave import given, then, when, use_step_matcher
 
+from tests.catalog_html import parse_html
 from tests.support import (
     BOOKING_STATUSES, application_url, body, context_rows, make_booking, make_departure,
 )
@@ -8,9 +9,9 @@ from tests.support import (
 use_step_matcher("re")
 
 
-@given(r'(?P<owner>Анна|Борис) организует выезд "(?P<label>[^"]+)" вместимостью (?P<capacity>\d+) мест')
-def organized_departure(context, owner, label, capacity):
-    make_departure(context, label, tour_name=label.split()[0], owner=owner, capacity=capacity)
+@given(r'(?P<owner>Анна|Борис) организует выезд "(?P<label>[^"]+)" с началом "(?P<start>[^"]+)" и вместимостью (?P<capacity>\d+) мест')
+def organized_departure(context, owner, label, start, capacity):
+    make_departure(context, label, tour_name=label.split()[0], owner=owner, start=start, capacity=capacity)
 
 
 @given(r'на выезде "(?P<label>[^"]+)" существуют брони')
@@ -54,18 +55,19 @@ def view_departure_bookings(context, label):
 
 @then(r'список содержит брони "(?P<first>[^"]+)", "(?P<second>[^"]+)" и "(?P<third>[^"]+)" с указанными путешественниками, количеством мест и состояниями')
 def full_booking_list(context, first, second, third):
-    rows = context_rows(context.response, "bookings")
-    expected = {context.bookings[alias].pk for alias in (first, second, third)}
-    assert {booking.pk for booking in rows} == expected
+    assert context.response.status_code == 200
+    rows = parse_html(context.response).find("tr", attribute="data-booking-code")
+    expected = {context.bookings[alias].code: context.bookings[alias] for alias in (first, second, third)}
+    assert sorted(row.attributes["data-booking-code"] for row in rows) == sorted(expected)
     source = {pk: data for data, pk in context.booking_rows}
-    for booking in rows:
+    for row in rows:
+        booking = expected[row.attributes["data-booking-code"]]
         data = source[booking.pk]
-        assert booking.user_id == context.users[data["путешественник"]].pk
-        assert booking.seats == int(data["мест"])
-        assert booking.status == BOOKING_STATUSES[data["состояние"]]
-        assert booking.code in body(context.response)
-        assert booking.user.display_name in body(context.response)
-        assert booking.get_status_display() in body(context.response)
+        assert [cell.text for cell in row.find("th")] == [booking.code]
+        assert [cell.text for cell in row.find("td", attribute="data-traveler")] == [data["путешественник"]]
+        assert [cell.text for cell in row.find("td", attribute="data-seats")] == [data["мест"]]
+        shown_status = [cell.text.casefold() for cell in row.find("td", attribute="data-status")]
+        assert shown_status == [data["состояние"].casefold()]
 
 
 @then(r'Анна видит вместимость (?P<capacity>\d+) мест, занято (?P<occupied>\d+) мест[ао]? и свободно (?P<free>\d+) мест')
@@ -74,17 +76,31 @@ def occupancy_visible(context, capacity, occupied, free):
     trip = context.response.context["departure"]
     assert trip.pk == context.viewed_departure.pk
     assert (trip.capacity, trip.reserved_seats, trip.available_seats) == (int(capacity), int(occupied), int(free))
-    for value in (capacity, occupied, free):
-        assert value in body(context.response)
+    page = parse_html(context.response)
+    scopes = page.find("section", attribute="data-departure-occupancy")
+    assert len(scopes) == 1
+    assert [label.text for label in scopes[0].find("dt")] == ["Вместимость", "Занято", "Свободно"]
+    for field, value in (("data-capacity", capacity), ("data-occupied", occupied), ("data-available", free)):
+        assert [metric.text for metric in scopes[0].find("dd", attribute=field)] == [value]
+
+
+@then("список бронирований выезда пуст")
+def empty_departure_booking_list(context):
+    assert context.response.status_code == 200
+    page = parse_html(context.response)
+    assert not page.find("tr", attribute="data-booking-code", visible=False)
+    assert any("пока нет бронирований" in heading.text for heading in page.find("h2"))
 
 
 @then(r'(?:Анна|Борис) получает отказ в просмотре бронирований этого выезда')
 def foreign_bookings_forbidden(context):
     assert context.response.status_code in (403, 404)
+    assert not parse_html(context.response).find("tr", attribute="data-booking-code", visible=False)
 
 
 @then(r'номер брони "(?P<alias>[^"]+)" и данные (?P<name>Глеба|Веры) не отображаются')
 def other_person_hidden(context, alias, name):
     booking = context.bookings[alias]
     assert booking.code not in body(context.response)
-    assert booking.user.display_name not in body(context.response)
+    assert booking.user.display_name not in parse_html(context.response).text
+    assert booking.user.username not in parse_html(context.response).text

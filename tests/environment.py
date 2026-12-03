@@ -2,6 +2,7 @@
 from datetime import datetime
 import os
 from unittest.mock import patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import django
@@ -20,14 +21,16 @@ from django.test.runner import DiscoverRunner
 def before_all(context):
     if context.config.dry_run:
         return
-    assert connections["default"].vendor == "postgresql", (
-        "Для проверки блокировок и одновременных запросов нужен PostgreSQL."
-    )
-    # Уникальное имя позволяет запускать тесты параллельно с сайтом и другими тестами.
-    name = f"test_poputi_behave_{os.getpid()}"
-    assert name != settings.DATABASES["default"]["NAME"]
-    connections["default"].settings_dict.setdefault("TEST", {})["NAME"] = name
-    connections["default"].settings_dict.setdefault("OPTIONS", {})["connect_timeout"] = 5
+    database = connections["default"]
+    if database.vendor != "postgresql":
+        raise RuntimeError("Для проверки блокировок и одновременных запросов нужен PostgreSQL.")
+    name = f"test_poputi_behave_{os.getpid()}_{uuid4().hex[:8]}"
+    if name == settings.DATABASES["default"]["NAME"]:
+        raise RuntimeError("Имя тестовой базы совпало с базой приложения.")
+    database.settings_dict.setdefault("TEST", {})["NAME"] = name
+    database.settings_dict.setdefault("OPTIONS", {})["connect_timeout"] = 5
+    # Соединение потока должно оставаться тем же до окончания HTTP-запроса.
+    database.settings_dict["CONN_MAX_AGE"] = None
     context.test_database_name = name
     runner = DiscoverRunner(verbosity=0, interactive=False, keepdb=False)
     runner.setup_test_environment()
@@ -38,9 +41,8 @@ def before_all(context):
 
 
 def before_scenario(context, scenario):
-    assert connections["default"].settings_dict["NAME"] == context.test_database_name, (
-        "Очистка разрешена только в отдельной тестовой БД."
-    )
+    if connections["default"].settings_dict["NAME"] != context.test_database_name:
+        raise RuntimeError("Очистка разрешена только в отдельной тестовой БД.")
     # Autocommit нужен для реальных конкурентных транзакций в отдельных потоках.
     call_command("flush", verbosity=0, interactive=False)
     overrides = override_settings(

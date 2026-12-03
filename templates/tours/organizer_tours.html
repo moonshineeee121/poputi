@@ -1,0 +1,39 @@
+{% extends 'base.html' %}
+{% load l10n %}
+{% block title %}Мои туры — Попути{% endblock %}
+{% block content %}
+<section class="bookings-wrap organizer-wrap">
+  <div class="section-heading">
+    <h1>Мои туры</h1>
+    <a class="button button-lime" href="{% url 'tours:create' %}">Опубликовать тур</a>
+  </div>
+  <div class="booking-list">
+    {% for tour in tours %}
+      <article class="organizer-card" data-tour-id="{{ tour.pk|unlocalize }}">
+        <div>
+          <div class="booking-labels">
+            {% if tour.is_archived %}<span class="status-badge cancelled">В архиве</span>
+            {% else %}<span class="status-badge">Опубликован</span>{% endif %}
+            <span class="card-location">{{ tour.direction }} · {{ tour.get_category_display }}</span>
+          </div>
+          <h2>{{ tour.name }}</h2>
+          <p>Выездов: {{ tour.departure_count }}</p>
+        </div>
+        <div class="organizer-actions">
+          <a class="button button-dark button-small" href="{% url 'tours:departures' tour.pk %}">Выезды</a>
+          <a class="button button-outline button-small" href="{% url 'tours:update' tour.pk %}">Редактировать</a>
+          {% if not tour.is_archived %}
+            <a class="text-link" href="{{ tour.get_absolute_url }}">Карточка тура ↗</a>
+            <form method="post" action="{% url 'tours:archive' tour.pk %}">
+              {% csrf_token %}
+              <button class="cancel-button" type="submit">В архив</button>
+            </form>
+          {% endif %}
+        </div>
+      </article>
+    {% empty %}
+      <div class="empty-state"><h2>У вас пока нет туров</h2><p>Опубликуйте маршрут и добавьте даты выездов.</p></div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

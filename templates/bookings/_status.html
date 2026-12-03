@@ -1,0 +1,4 @@
+<div class="booking-labels">
+  <span class="status-badge{% if booking.status == 'cancelled' %} cancelled{% endif %}">{{ booking.get_status_display }}</span>
+  <span class="booking-code">№ {{ booking.code }}</span>
+</div>

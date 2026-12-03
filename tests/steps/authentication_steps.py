@@ -3,6 +3,7 @@ from behave import given, then, when, use_step_matcher
 from django.contrib.auth import get_user_model
 from django.urls import reverse
 
+from tests.catalog_html import parse_html
 from tests.support import assert_login_redirect, body, make_booking, make_user, personal_bookings, sign_in
 
 use_step_matcher("re")
@@ -30,6 +31,11 @@ def previous_session_ended(context, username):
 def separate_bookings(context, first, first_alias, second, second_alias):
     make_booking(context, first, alias=first_alias)
     make_booking(context, second, alias=second_alias)
+
+
+@given(r'у пользователя "(?P<username>[^"]+)" есть бронь "(?P<alias>[^"]+)"')
+def existing_booking(context, username, alias):
+    make_booking(context, username, alias=alias)
 
 
 @when(r'посетитель входит с логином "(?P<username>[^"]+)" и паролем "(?P<password>[^"]+)"')
@@ -82,7 +88,6 @@ def only_own_booking(context, alias):
     response, bookings = personal_bookings(context)
     expected = context.bookings[alias]
     assert [booking.pk for booking in bookings] == [expected.pk]
-    assert expected.code in body(response)
-    for label, booking in context.bookings.items():
-        if label != alias:
-            assert booking.code not in body(response)
+    cards = parse_html(response).find("article", attribute="data-booking-code")
+    assert [card.attributes["data-booking-code"] for card in cards] == [expected.code]
+    assert expected.code in cards[0].text

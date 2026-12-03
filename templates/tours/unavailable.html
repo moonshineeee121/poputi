@@ -1,0 +1,10 @@
+{% extends 'base.html' %}
+{% block title %}Тур недоступен — Попути{% endblock %}
+{% block content %}
+<div class="content-wrap">
+  <div class="empty-state">
+    <h1>Тур недоступен</h1>
+    <a class="button button-lime" href="{% url 'tours:home' %}#tours">Посмотреть другие туры</a>
+  </div>
+</div>
+{% endblock %}

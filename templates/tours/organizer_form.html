@@ -1,0 +1,33 @@
+{% extends 'base.html' %}
+{% block title %}{{ title }} — Попути{% endblock %}
+{% block content %}
+<section class="bookings-wrap organizer-wrap">
+  {% if tour %}
+    <a class="back-link" href="{% url 'tours:departures' tour.pk %}">← Выезды</a>
+  {% else %}
+    <a class="back-link" href="{% url 'tours:mine' %}">← Мои туры</a>
+  {% endif %}
+  <div class="section-heading"><h1>{{ title }}</h1></div>
+  {% if tour %}<p class="card-location">{{ tour.name }} · время московское</p>{% endif %}
+  <form class="organizer-form" method="post">
+    {% csrf_token %}
+    {% if form.non_field_errors %}<div class="notice error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    {% if form.has_booking_history %}
+      <p class="notice">У выезда есть история бронирований. Даты и цена зафиксированы.</p>
+    {% endif %}
+    {% for field in form.hidden_fields %}
+      {{ field }}
+      {% if field.errors %}<div class="notice error" role="alert">{{ field.errors }}</div>{% endif %}
+    {% endfor %}
+    {% for field in form.visible_fields %}
+      <div class="form-field">
+        <label for="{{ field.id_for_label }}">{{ field.label }}{% if not field.field.required %} <small>(необязательно)</small>{% endif %}</label>
+        {{ field }}
+        {% if field.errors %}<div class="field-error" role="alert">{{ field.errors }}</div>{% endif %}
+        {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+      </div>
+    {% endfor %}
+    <button class="button button-lime" type="submit">{{ submit_label }}</button>
+  </form>
+</section>
+{% endblock %}

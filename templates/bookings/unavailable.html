@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ title }} — Попути{% endblock %}
+{% block content %}
+<div class="bookings-wrap">
+  <section class="empty-state" aria-labelledby="unavailable-heading">
+    <h1 id="unavailable-heading">{{ title }}</h1>
+    <p role="alert">{{ explanation }}</p>
+    <a class="button button-lime" href="{% url 'bookings:mine' %}">Мои бронирования</a>
+    <a class="text-link" href="{% url 'tours:home' %}#tours">Вернуться к каталогу</a>
+  </section>
+</div>
+{% endblock %}

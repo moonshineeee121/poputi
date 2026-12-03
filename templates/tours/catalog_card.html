@@ -1,0 +1,33 @@
+{% load static travel %}
+<article class="tour-card" data-tour-card>
+  <a class="card-photo" href="{{ card.tour.get_absolute_url }}{% if departure_view %}?departure={{ card.departure.pk }}#booking-title{% endif %}">
+    <img src="{% static card.tour.image %}" alt="{{ card.tour.direction }}" loading="lazy">
+    <span class="photo-tag">{{ card.tour.get_category_display }}</span>
+    <span class="photo-arrow" aria-hidden="true">↗</span>
+    {% if card.departure %}<span class="photo-duration">{{ card.departure.duration }} дн. / {{ card.departure.duration|add:'-1' }} ноч.</span>{% endif %}
+  </a>
+  <div class="card-content">
+    <div class="card-location"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 10c0 5-7 10-7 10S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/></svg>{{ card.tour.direction }}</div>
+    <h3><a href="{{ card.tour.get_absolute_url }}{% if departure_view %}?departure={{ card.departure.pk }}#booking-title{% endif %}">{{ card.tour.name }}</a></h3>
+    {% if card.tour.summary %}<p>{{ card.tour.summary }}</p>{% endif %}
+    <div class="card-bottom">
+      <div>
+        {% if card.price %}
+          {% if not departure_view %}<span class="price-prefix">от </span>{% endif %}<strong>{{ card.price|rubles }}</strong><small>за человека</small>
+        {% else %}
+          <strong>Скоро новые даты</strong>
+        {% endif %}
+      </div>
+      <div class="card-date">
+        {% if departure_view %}
+          <span><time datetime="{{ card.departure.starts_at|date:'c' }}">{{ card.departure.starts_at|date:'j E Y, H:i' }}</time></span>
+          {% if card.departure.available_seats %}Свободно мест: {{ card.departure.available_seats }}{% else %}Все места заняты{% endif %}
+        {% elif card.departure %}
+          Ближайший выезд<span>{{ card.departure.starts_at|date:'j E' }}</span>
+        {% else %}
+          Следите за обновлениями
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</article>

@@ -2,6 +2,7 @@
 from behave import given, then, use_step_matcher
 from django.contrib.auth.models import AnonymousUser
 
+from tests.catalog_html import parse_html
 from tests.support import assert_login_redirect, body, date_time, make_user, sign_in
 
 use_step_matcher("re")
@@ -43,5 +44,9 @@ def login_required(context):
 @then("сведения о бронированиях не отображаются")
 def no_booking_disclosure(context):
     assert_login_redirect(context.response)
-    for booking in context.bookings.values():
-        assert booking.code not in body(context.response)
+    login_page = context.client.get(context.response.url)
+    assert login_page.status_code == 200
+    assert not parse_html(login_page).find(attribute="data-booking-code")
+    for response in (context.response, login_page):
+        for booking in context.bookings.values():
+            assert booking.code not in body(response)

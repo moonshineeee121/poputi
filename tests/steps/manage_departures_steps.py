@@ -4,22 +4,56 @@
 список его выездов ожидается в tours:departures. Эти маршруты должны предоставлять
 проверку владельца и формы, а не подменяться изменением модели внутри теста.
 """
+from datetime import datetime
 from decimal import Decimal
+from urllib.parse import urljoin
 from uuid import uuid4
 
 from behave import given, then, when, use_step_matcher
 from django.test import Client
+from django.urls import reverse
+from django.utils.formats import date_format
 
 from bookings.models import Booking
-from bookings.services import BookingError, create_booking
+from tests.catalog_html import parse_html
 from tours.models import Departure
 from tests.support import (
-    DEPARTURE_FIELDS, application_url, assert_inventory, assert_status, body,
-    concurrent_calls, context_rows, date_time, departure_payload, make_booking,
+    DEPARTURE_FIELDS, application_url, assert_inventory, assert_status,
+    concurrent_calls, date_time, departure_payload, make_booking,
     make_departure, make_user, table_values,
 )
 
 use_step_matcher("re")
+
+
+def schedule_rows(response):
+    assert response.status_code == 200
+    schedules = parse_html(response).find("ul", css_class="departure-schedule")
+    if not schedules:
+        return []
+    assert len(schedules) == 1
+    return schedules[0].find("li")
+
+
+def schedule_dates(row):
+    return [datetime.fromisoformat(node.attributes["datetime"]) for node in row.find("time", attribute="datetime")]
+
+
+def public_departure(response, start, end):
+    rows = [row for row in schedule_rows(response) if schedule_dates(row) == [start, end]]
+    assert len(rows) == 1, f"В расписании не найден выезд {start} — {end}."
+    return rows[0]
+
+
+def saved_bookings(trip):
+    return set(trip.bookings.values_list("pk", "status", "seats", "user_id"))
+
+
+def visible_field_errors(response, key):
+    field_id = response.context["form"][key].id_for_label
+    groups = parse_html(response).find(css_class="form-field")
+    group, = [group for group in groups if any(label.attributes.get("for") == field_id for label in group.find("label"))]
+    return [message.text for error in group.find(css_class="field-error") for message in error.find("li")]
 
 
 def remember_departure(context, trip):
@@ -135,15 +169,23 @@ def forbidden_close(context, label):
 @when(r'Анна уменьшает вместимость выезда "(?P<label>[^"]+)" до (?P<capacity>\d+) мест одновременно с попыткой Бориса забронировать ещё (?P<seats>\d+) места')
 def resize_and_book(context, label, capacity, seats):
     trip = context.departures[label]
+    trip.refresh_from_db()
     url = application_url("tours:departure_update", trip.pk)
     owner_client = Client()
     owner_client.force_login(make_user(context, "Анна"))
+    traveler_client = context.client
     context.race_trip = trip
+    context.capacity_before_race = trip.capacity
+    context.bookings_before_race = saved_bookings(trip)
     context.resize_target = int(capacity)
+    context.race_booking_seats = int(seats)
+    context.race_request_key = uuid4()
+    booking_url = reverse("bookings:create", args=[trip.pk])
+    booking_payload = {"seats": seats, "request_key": str(context.race_request_key)}
     context.results = concurrent_calls([
         lambda: owner_client.post(url, departure_payload(trip, capacity=capacity)),
-        lambda: create_booking(user=context.user, departure_id=trip.pk, seats=int(seats), request_key=uuid4()),
-    ])
+        lambda: traveler_client.post(booking_url, booking_payload),
+    ], departure_id=trip.pk)
 
 
 @then(r'в карточке тура "(?P<name>[^"]+)" доступен для бронирования выезд "(?P<label>[^"]+)"')
@@ -160,9 +202,16 @@ def new_departure_visible(context, name, label):
     assert trip.capacity == int(context.creation_payload["capacity"])
     context.departures[label] = trip
     context.selected_departure = trip
-    response = context.client.get(tour.get_absolute_url())
-    assert trip.pk in [row.pk for row in context_rows(response, "departures")]
-    assert trip.status == "open" and trip.starts_at > context.now
+    detail_url = tour.get_absolute_url()
+    row = public_departure(context.client.get(detail_url), trip.starts_at, trip.ends_at)
+    choices = [link for link in row.find("a") if link.text == "Выбрать выезд"]
+    assert len(choices) == 1
+    response = context.client.get(urljoin(detail_url, choices[0].attributes["href"]))
+    assert response.status_code == 200
+    form, = parse_html(response).find("form", attribute="data-booking-form")
+    assert form.attributes.get("action") == reverse("bookings:create", args=[trip.pk])
+    assert form.attributes.get("method", "").lower() == "post"
+    assert any(button.text.startswith("Забронировать") and "disabled" not in button.attributes for button in form.find("button"))
 
 
 @then(r'его цена за место равна (?P<price>\d+) рублей')
@@ -171,8 +220,9 @@ def departure_price(context, price):
     trip.refresh_from_db()
     assert trip.price == Decimal(price)
     response = context.client.get(trip.tour.get_absolute_url())
-    displayed = next(row for row in context_rows(response, "departures") if row.pk == trip.pk)
-    assert displayed.price == Decimal(price)
+    row = public_departure(response, trip.starts_at, trip.ends_at)
+    expected = f"{int(price):,} ₽".replace(",", " ")
+    assert [element.text for element in row.find("strong")] == [expected]
 
 
 @then(r'Анна видит ошибку поля "(?P<field>[^"]+)"')
@@ -181,7 +231,7 @@ def invalid_departure_field(context, field):
     errors = context.response.context["form"].errors
     key = DEPARTURE_FIELDS[field]
     assert key in errors, errors
-    assert errors[key][0] in body(context.response)
+    assert visible_field_errors(context.response, key) == list(errors[key])
 
 
 @then(r'новый выезд не появляется в карточке тура "(?P<name>[^"]+)"')
@@ -189,15 +239,18 @@ def no_new_departure(context, name):
     tour = context.tours[name]
     assert set(tour.departures.values_list("pk", flat=True)) == context.departure_ids_before
     response = context.client.get(tour.get_absolute_url())
-    assert {row.pk for row in context_rows(response, "departures")} <= context.departure_ids_before
+    visible_dates = {tuple(schedule_dates(row)) for row in schedule_rows(response)}
+    original_dates = set(tour.departures.filter(pk__in=context.departure_ids_before).values_list("starts_at", "ends_at"))
+    assert visible_dates <= original_dates
 
 
 @then(r'в публичной карточке тура выезд "(?P<label>[^"]+)" начинается "(?P<start>[^"]+)" и заканчивается "(?P<end>[^"]+)"')
 def modified_dates(context, label, start, end):
     trip = context.departures[label]
     response = context.client.get(trip.tour.get_absolute_url())
-    displayed = next(row for row in context_rows(response, "departures") if row.pk == trip.pk)
-    assert displayed.starts_at == date_time(start) and displayed.ends_at == date_time(end)
+    start, end = date_time(start), date_time(end)
+    row = public_departure(response, start, end)
+    assert [node.text for node in row.find("time")] == [date_format(value, "j E Y, H:i") for value in (start, end)]
 
 
 @then("Анна получает отказ в изменении условий выезда с историей бронирований")
@@ -205,6 +258,8 @@ def historical_change_forbidden(context):
     assert context.response.status_code in (200, 400)
     errors = context.response.context["form"].errors
     assert errors and "бронирован" in str(errors).lower(), errors
+    alerts = parse_html(context.response).find(attribute="role", css_class="error")
+    assert any("зафиксированы" in alert.text and "бронирован" in alert.text for alert in alerts)
 
 
 @then("начало, окончание и цена выезда сохраняют исходные значения")
@@ -218,8 +273,9 @@ def unchanged_conditions(context):
 def public_inventory(context, label, free):
     trip = context.departures[label]
     response = context.client.get(trip.tour.get_absolute_url())
-    displayed = next(row for row in context_rows(response, "departures") if row.pk == trip.pk)
-    assert displayed.available_seats == int(free)
+    row = public_departure(response, trip.starts_at, trip.ends_at)
+    availability = [node.text.split(" · ")[-1] for node in row.find("div")]
+    assert f"Свободно мест: {free}" in availability
     assert_inventory(context, label, free)
 
 
@@ -242,21 +298,18 @@ def capacity_equals(context, label, capacity):
 def occupied_seats_error(context, seats):
     assert context.response.status_code in (200, 400)
     errors = context.response.context["form"].errors
-    assert "capacity" in errors and str(seats) in str(errors["capacity"]), errors
-    assert errors["capacity"][0] in body(context.response)
+    assert "capacity" in errors, errors
+    assert f"Уже забронировано {seats} мест." in visible_field_errors(context.response, "capacity")
 
 
 @then(r'новые бронирования выезда "(?P<label>[^"]+)" недоступны')
 def closed_departure_cannot_be_booked(context, label):
     trip = context.departures[label]
-    before = trip.bookings.count()
-    try:
-        create_booking(user=context.user, departure_id=trip.pk, seats=1, request_key=uuid4())
-    except BookingError as error:
-        assert error.code == "unavailable"
-    else:
-        raise AssertionError("Закрытый выезд всё ещё можно забронировать.")
-    assert trip.bookings.count() == before
+    before = saved_bookings(trip)
+    response = context.client.post(reverse("bookings:create", args=[trip.pk]), {"seats": 1, "request_key": str(uuid4())})
+    assert response.status_code in (400, 409)
+    assert "Бронирование этого выезда закрыто" in parse_html(response).text
+    assert saved_bookings(trip) == before
 
 
 @then(r'бронь Бориса на (?P<seats>\d+) места остаётся подтверждённой')
@@ -268,7 +321,10 @@ def boris_still_confirmed(context, seats):
 def closed_departure_manageable(context, label):
     trip = context.departures[label]
     response = context.client.get(application_url("tours:departures", trip.tour_id))
-    assert trip.pk in [row.pk for row in context_rows(response, "departures")]
+    assert response.status_code == 200
+    rows = parse_html(response).find("article", attribute="data-departure-id")
+    trip_row, = [row for row in rows if row.attributes["data-departure-id"] == str(trip.pk)]
+    assert any(link.attributes.get("href") == reverse("tours:departure_bookings", args=[trip.pk]) for link in trip_row.find("a"))
 
 
 @then(r'выезд "(?P<label>[^"]+)" не отображается в публичной карточке тура')
@@ -277,7 +333,12 @@ def archived_departure_hidden(context, label):
     trip.refresh_from_db()
     assert trip.status == "archived"
     response = context.client.get(trip.tour.get_absolute_url())
-    assert trip.pk not in [row.pk for row in context_rows(response, "departures")]
+    assert [trip.starts_at, trip.ends_at] not in [schedule_dates(row) for row in schedule_rows(response)]
+    assert all(
+        option.attributes.get("value") != str(trip.pk)
+        for select in parse_html(response).find("select", attribute="data-departure")
+        for option in select.find("option")
+    )
 
 
 @then("Анна по-прежнему может просмотреть отменённую бронь Бориса на этот выезд")
@@ -285,8 +346,10 @@ def cancelled_history_accessible(context):
     booking = context.bookings["boris-cancelled"]
     assert_status(booking, "cancelled")
     response = context.client.get(application_url("tours:departure_bookings", booking.departure_id))
-    assert booking.pk in [row.pk for row in context_rows(response, "bookings")]
-    assert booking.code in body(response)
+    assert response.status_code == 200
+    rows = parse_html(response).find("tr", attribute="data-booking-code")
+    row, = [row for row in rows if row.attributes["data-booking-code"] == booking.code]
+    assert [cell.text for cell in row.find("td", attribute="data-status")] == [booking.get_status_display()]
 
 
 @then(r'Борис получает отказ в управлении выездами тура "(?P<name>[^"]+)"')
@@ -310,21 +373,33 @@ def no_extra_departures(context, name):
 def exactly_one_operation(context):
     trip = context.race_trip
     trip.refresh_from_db()
-    response, booking = context.results
-    resize_ok = trip.capacity == context.resize_target and response.status_code in (200, 302)
-    booking_ok = isinstance(booking, Booking)
+    resize_response, booking_response = context.results
+    booking = trip.bookings.filter(request_key=context.race_request_key, user=context.user).first()
+    resize_ok = trip.capacity == context.resize_target
+    booking_ok = booking is not None
     assert int(resize_ok) + int(booking_ok) == 1, context.results
+    expected_bookings = context.bookings_before_race.copy()
+    if resize_ok:
+        assert resize_response.status_code in (302, 303)
+    else:
+        assert trip.capacity == context.capacity_before_race
+        assert booking.status == Booking.Status.CONFIRMED and booking.seats == context.race_booking_seats
+        assert booking_response.status_code in (302, 303)
+        expected_bookings.add((booking.pk, booking.status, booking.seats, booking.user_id))
+    assert saved_bookings(trip) == expected_bookings
     context.resize_succeeded = resize_ok
 
 
 @then("другая операция получает отказ из-за несовместимого числа мест")
 def incompatible_operation_rejected(context):
-    response, booking = context.results
+    resize_response, booking_response = context.results
     if context.resize_succeeded:
-        assert isinstance(booking, BookingError) and booking.code == "capacity", booking
+        assert booking_response.status_code in (400, 409)
+        assert "Недостаточно мест" in parse_html(booking_response).text
     else:
-        assert response.status_code in (200, 400)
-        assert "capacity" in response.context["form"].errors
+        assert resize_response.status_code in (200, 400, 409)
+        assert "capacity" in resize_response.context["form"].errors
+        assert any("Уже забронировано" in error for error in visible_field_errors(resize_response, "capacity"))
 
 
 @then("число подтверждённых мест на выезде не превышает его вместимость")

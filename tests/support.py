@@ -2,19 +2,21 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from decimal import Decimal
-import re
-from threading import Barrier
+from queue import Empty, Queue
+from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import connections
+from django.db import connections, transaction
 from django.db.models import Sum
 from django.urls import NoReverseMatch, reverse
 
 from bookings.models import Booking
 from bookings.services import BookingError
+from tests.catalog_html import parse_html
 from tours.models import Departure, Tour
 
 
@@ -133,20 +135,25 @@ def personal_bookings(context):
 
 
 def assert_booking_visible(response, booking):
+    card = booking_card(response, booking)
+    assert booking.code in card.text
+    badges = card.find(css_class="status-badge")
+    assert [badge.text for badge in badges] == [booking.get_status_display()]
+
+
+def booking_card(response, booking):
     assert response.status_code == 200
-    assert booking.code in body(response)
-    assert booking.get_status_display() in body(response)
-
-
-def booking_article(response, booking):
-    match = re.search(r'<article\b[^>]*data-booking-code="' + re.escape(booking.code) + r'"[^>]*>(.*?)</article>', body(response), re.DOTALL)
-    assert match is not None, f"Не найдена карточка брони {booking.code}"
-    return match.group(1)
+    cards = parse_html(response).find("article", attribute="data-booking-code")
+    matches = [card for card in cards if card.attributes["data-booking-code"] == booking.code]
+    assert len(matches) == 1, f"Ожидалась одна карточка брони {booking.code}, найдено {len(matches)}"
+    return matches[0]
 
 
 def assert_login_redirect(response):
     assert response.status_code == 302, f"Ожидалось приглашение войти, получен {response.status_code}"
-    assert response.url.startswith(reverse("accounts:login") + "?next=")
+    target = urlsplit(response.url)
+    assert not target.netloc and target.path == reverse("accounts:login")
+    assert parse_qs(target.query).get("next") == [response.wsgi_request.get_full_path()]
 
 
 def application_url(name, *args):
@@ -174,20 +181,56 @@ def departure_payload(trip=None, **changes):
     return values
 
 
-def concurrent_calls(functions):
-    barrier = Barrier(len(functions))
+def concurrent_calls(functions, *, departure_id):
+    """Hold the row until all independent connections are waiting on its lock."""
+    worker_pids = Queue()
 
     def run(function):
-        connections.close_all()
+        connection = connections["default"]
         try:
-            barrier.wait(timeout=10)
+            with connection.cursor() as cursor:
+                cursor.execute("SET statement_timeout = '15s'")
+                cursor.execute("SELECT pg_backend_pid()")
+                worker_pids.put(cursor.fetchone()[0])
             try:
                 return function()
             except (BookingError, ValidationError) as error:
                 return error
         finally:
-            connections.close_all()
+            connection.close()
+
+    def blocked_by_coordinator(pid, wait_graph, coordinator, visited):
+        if pid == coordinator:
+            return True
+        if pid in visited:
+            return False
+        return any(
+            blocked_by_coordinator(blocker, wait_graph, coordinator, visited | {pid})
+            for blocker in wait_graph.get(pid, ())
+        )
 
     with ThreadPoolExecutor(max_workers=len(functions)) as pool:
-        futures = [pool.submit(run, function) for function in functions]
+        with transaction.atomic():
+            Departure.objects.select_for_update().get(pk=departure_id)
+            with connections["default"].cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                coordinator = cursor.fetchone()[0]
+                futures = [pool.submit(run, function) for function in functions]
+                try:
+                    pids = [worker_pids.get(timeout=5) for _ in futures]
+                except Empty as error:
+                    raise AssertionError("Потоки не открыли отдельные соединения PostgreSQL.") from error
+
+                deadline = monotonic() + 8
+                while True:
+                    cursor.execute(
+                        "SELECT pid, pg_blocking_pids(pid) FROM unnest(%s::integer[]) AS workers(pid)",
+                        [pids],
+                    )
+                    wait_graph = dict(cursor.fetchall())
+                    if all(blocked_by_coordinator(pid, wait_graph, coordinator, set()) for pid in pids):
+                        break
+                    if monotonic() >= deadline or any(future.done() for future in futures):
+                        raise AssertionError(f"Операции не пересеклись на блокировке выезда: {wait_graph}")
+                    sleep(0.02)
         return [future.result(timeout=30) for future in futures]

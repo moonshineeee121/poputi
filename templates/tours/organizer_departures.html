@@ -1,0 +1,48 @@
+{% extends 'base.html' %}
+{% load l10n travel %}
+{% block title %}Выезды · {{ tour.name }} — Попути{% endblock %}
+{% block content %}
+<section class="bookings-wrap organizer-wrap">
+  <a class="back-link" href="{% url 'tours:mine' %}">← Мои туры</a>
+  <div class="section-heading">
+    <h1>Выезды · {{ tour.name }}</h1>
+    {% if not tour.is_archived %}
+      <a class="button button-lime" href="{% url 'tours:departure_create' tour.pk %}">Добавить выезд</a>
+    {% else %}
+      <span class="status-badge cancelled">Тур в архиве</span>
+    {% endif %}
+  </div>
+  <div class="booking-list">
+    {% for departure in departures %}
+      <article class="organizer-card" data-departure-id="{{ departure.pk|unlocalize }}">
+        <div>
+          <div class="booking-labels">
+            <span class="status-badge{% if departure.status != 'open' %} cancelled{% endif %}">{{ departure.get_status_display }}</span>
+            <span class="card-location">{{ departure.price|rubles }} за место</span>
+          </div>
+          <h2><time datetime="{{ departure.starts_at|date:'c' }}">{{ departure.starts_at|date:'j E Y' }}</time> — <time datetime="{{ departure.ends_at|date:'c' }}">{{ departure.ends_at|date:'j E Y' }}</time></h2>
+          <p>Свободно {{ departure.available_seats }} из {{ departure.capacity }} мест</p>
+        </div>
+        <div class="organizer-actions">
+          <a class="button button-dark button-small" href="{% url 'tours:departure_bookings' departure.pk %}">Бронирования</a>
+          <a class="button button-outline button-small" href="{% url 'tours:departure_update' departure.pk %}">Редактировать</a>
+          {% if departure.status == 'open' and not tour.is_archived %}
+            <form method="post" action="{% url 'tours:departure_close' departure.pk %}">
+              {% csrf_token %}
+              <button class="cancel-button" type="submit">Закрыть бронирование</button>
+            </form>
+          {% endif %}
+          {% if departure.status != 'archived' %}
+            <form method="post" action="{% url 'tours:departure_archive' departure.pk %}">
+              {% csrf_token %}
+              <button class="cancel-button" type="submit">В архив</button>
+            </form>
+          {% endif %}
+        </div>
+      </article>
+    {% empty %}
+      <div class="empty-state"><h2>Пока нет выездов</h2>{% if not tour.is_archived %}<p>Добавьте даты, цену и число мест для первого выезда.</p>{% endif %}</div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,8 @@
+{% if booking.status == 'confirmed' and booking.departure.starts_at > now %}
+  <form method="post" action="{% url 'bookings:cancel' booking.reference %}" data-cancel-form>
+    {% csrf_token %}
+    <button class="cancel-button" type="submit">Отменить бронь</button>
+  </form>
+{% elif booking.status == 'confirmed' %}
+  <small>Выезд уже начался</small>
+{% endif %}

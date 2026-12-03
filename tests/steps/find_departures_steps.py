@@ -1,8 +1,14 @@
 """Шаги features/catalog/find_departures.feature: проверяются результаты сайта."""
+from collections import Counter
+from decimal import Decimal
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+
 from behave import given, then, when, use_step_matcher
 from django.urls import reverse
+from django.utils.formats import date_format
 
-from tests.support import CATEGORIES, STATUSES, body, context_rows, make_departure, make_tour
+from tests.catalog_html import parse_html
+from tests.support import CATEGORIES, STATUSES, make_departure, make_tour
 
 use_step_matcher("re")
 
@@ -17,7 +23,6 @@ def searchable_tours(context):
 def searchable_departures(context):
     for row in context.table:
         make_departure(context, row["выезд"], row["тур"], start=row["начало"], price=row["цена за место"])
-    context.initial_departure_ids = [trip.pk for trip in context.departures.values()]
 
 
 @given(r'дополнительно существуют выезды тура "(?P<name>[^"]+)"')
@@ -39,7 +44,11 @@ def search_text(context, text):
 @given(r'посетитель отобрал выезды категории "(?P<category>[^"]+)"')
 @when(r'посетитель отбирает выезды категории "(?P<category>[^"]+)"')
 def filter_category(context, category):
-    search(context, category=CATEGORIES[category])
+    if context.response is None:
+        context.response = context.client.get(reverse("tours:home"))
+    page = parse_html(context.response)
+    [link] = [item for item in page.find("a", css_class="category-chip") if item.text == category]
+    follow_link(context, link)
 
 
 @when(r'посетитель отбирает выезды с датой начала от "(?P<start>[^"]+)" до "(?P<end>[^"]+)"')
@@ -63,20 +72,45 @@ def combined_filters(context):
 
 @when(r'посетитель сортирует результат по (?P<order>возрастанию|убыванию) цены(?: за место)?')
 def sort_price(context, order):
-    search(context, sort="price" if order == "возрастанию" else "-price")
+    if context.response is None:
+        context.response = context.client.get(reverse("tours:home"), {"view": "departures"})
+    [form] = parse_html(context.response).find("form", attribute="data-filters")
+    assert form.attributes.get("method", "").lower() == "get"
+    [sort] = [element for element in form.find("select") if element.attributes.get("name") == "sort"]
+    label = "Дешевле" if order == "возрастанию" else "Дороже"
+    [option] = [option for option in sort.find("option") if option.text == label]
+    data = {
+        element.attributes["name"]: element.attributes.get("value", "")
+        for element in form.find("input", attribute="name", visible=False)
+        if "disabled" not in element.attributes
+    }
+    data[sort.attributes["name"]] = option.attributes["value"]
+    target = target_url(context, form.attributes.get("action", ""))
+    context.response = context.client.get(target, data)
 
 
-@given(r'посетитель применил поиск "(?P<text>[^"]+)" и фильтр цены за место до (?P<price>\d+) рублей')
-def initial_filters(context, text, price):
-    search(context, q=text, price_to=price)
+@given('посетитель применил поиск "Алтай" и фильтр цены за место до 20000 рублей')
+def initial_filters(context):
+    search(context, q="Алтай", price_to=20000)
+    assert result_departures(context) == ["Алтай 10 июня"]
 
 
 @when("посетитель сбрасывает поиск и все фильтры")
 def reset_filters(context):
-    # Ссылка «Сбросить» ведёт на каталог без query string.
-    assert f'href="{reverse("tours:home")}#tours"' in body(context.response)
-    context.filters = {}
-    search(context)
+    [form] = parse_html(context.response).find("form", attribute="data-filters")
+    [link] = [element for element in form.find("a", attribute="href") if element.text == "Сбросить"]
+    follow_link(context, link)
+    assert not any(key in context.response.wsgi_request.GET for key in ("q", "category", "date_from", "date_to", "price_from", "price_to", "guests", "sort"))
+
+
+def target_url(context, href):
+    resolved = urlsplit(urljoin(context.response.wsgi_request.get_full_path(), href))
+    assert not resolved.netloc and not resolved.scheme, href
+    return urlunsplit(("", "", resolved.path, resolved.query, ""))
+
+
+def follow_link(context, link):
+    context.response = context.client.get(target_url(context, link.attributes["href"]))
 
 
 @when(r'посетитель задаёт фильтр "(?P<field>[^"]+)" от "(?P<start>[^"]+)" до "(?P<end>[^"]+)"')
@@ -85,29 +119,61 @@ def invalid_range(context, field, start, end):
     search(context, **{f"{prefix}_from": start, f"{prefix}_to": end})
 
 
+def result_links(context):
+    assert context.response.status_code == 200
+    trips = {str(trip.pk): (label, trip) for label, trip in context.departures.items()}
+    results = []
+    for card in parse_html(context.response).find("article", attribute="data-tour-card"):
+        [heading] = card.find("h3")
+        [link] = heading.find("a", attribute="href")
+        target = urlsplit(link.attributes["href"])
+        [identifier] = parse_qs(target.query).get("departure", [])
+        assert identifier in trips, f"Неизвестный выезд {identifier}"
+        label, trip = trips[identifier]
+        assert target.path == trip.tour.get_absolute_url()
+        assert link.text == trip.tour.name
+        [time] = card.find("time")
+        assert time.text == date_format(trip.starts_at, "j E Y, H:i")
+        [price] = card.find("strong")
+        assert price.text.endswith(" ₽")
+        amount = Decimal(price.text.removesuffix(" ₽").replace(" ", "").replace(",", "."))
+        assert amount == trip.price
+        results.append((label, link))
+    return results
+
+
 def result_departures(context):
-    # Проверяется то, что вернул сайт. Нельзя заново строить запрос к БД в тесте:
-    # это скрыло бы потерю второго выезда при группировке карточек по турам.
-    return [card["departure"] for card in context_rows(context.response, "cards") if card["departure"] is not None]
+    return [label for label, link in result_links(context)]
 
 
-def departure_labels(context, identifiers):
-    names = {trip.pk: label for label, trip in context.departures.items()}
-    return [names[identifier] for identifier in identifiers]
+@when(r'посетитель открывает из результата выезд "(?P<label>[^"]+)"')
+def open_departure_result(context, label):
+    [link] = [link for name, link in result_links(context) if name == label]
+    follow_link(context, link)
+
+
+@then(r'в форме бронирования выбран выезд "(?P<label>[^"]+)"')
+def selected_departure(context, label):
+    assert context.response.status_code == 200
+    expected = context.departures[label]
+    [form] = parse_html(context.response).find("form", attribute="data-booking-form")
+    [option] = form.find("option", attribute="selected")
+    assert option.attributes["value"] == str(expected.pk)
+    assert form.attributes["action"] == reverse("bookings:create", args=[expected.pk])
 
 
 @then("результат содержит только следующие выезды")
 def result_matches(context):
-    expected = {context.departures[row["выезд"]].pk for row in context.table}
-    actual = {trip.pk for trip in result_departures(context)}
-    assert actual == expected, f"Сайт вернул: {departure_labels(context, sorted(actual))}; ожидались: {departure_labels(context, sorted(expected))}"
+    expected = [row["выезд"] for row in context.table]
+    actual = result_departures(context)
+    assert Counter(actual) == Counter(expected), f"Сайт вернул: {actual}; ожидались: {expected}"
 
 
 @then("выезды показаны в следующем порядке")
 def result_order(context):
-    expected = [context.departures[row["выезд"]].pk for row in context.table]
-    actual = [trip.pk for trip in result_departures(context)]
-    assert actual == expected, f"Порядок выездов: {departure_labels(context, actual)}; ожидался: {departure_labels(context, expected)}"
+    expected = [row["выезд"] for row in context.table]
+    actual = result_departures(context)
+    assert actual == expected, f"Порядок выездов: {actual}; ожидался: {expected}"
 
 
 @then("список найденных выездов пуст")
@@ -117,18 +183,18 @@ def empty_result(context):
 
 @then("результат содержит все 4 исходных выезда в порядке возрастания даты начала")
 def all_initial_departures(context):
-    expected = [trip.pk for trip in sorted(context.departures.values(), key=lambda trip: trip.starts_at)]
-    assert len(expected) == 4
-    actual = [trip.pk for trip in result_departures(context)]
-    assert actual == expected, f"После сброса фильтров сайт вернул: {departure_labels(context, actual)}; ожидались: {departure_labels(context, expected)}"
+    expected = ["Алтай 10 июня", "Казань 15 июня", "Алтай 20 июня", "Карелия 25 июня"]
+    actual = result_departures(context)
+    assert actual == expected, f"После сброса фильтров сайт вернул: {actual}; ожидались: {expected}"
 
 
 @then(r'посетитель видит ошибку в диапазоне фильтра "(?P<field>[^"]+)"')
 def range_error(context, field):
-    key = {"дата начала": "date_to", "цена за место": "price_to"}[field]
+    label = {"дата начала": "дат", "цена за место": "цен"}[field]
     assert context.response.status_code == 200
-    assert key in context.response.context["search"].errors
-    assert "Проверьте диапазон" in body(context.response)
+    page = parse_html(context.response)
+    alerts = [element for element in page.find(attribute="role") if element.attributes.get("role") == "alert"]
+    assert any(f"Проверьте диапазон {label}" in alert.text for alert in alerts)
 
 
 @then("список подобранных выездов не отображается")

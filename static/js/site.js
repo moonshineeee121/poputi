@@ -12,14 +12,29 @@ const bookingForm = document.querySelector('[data-booking-form]');
 if (bookingForm) {
   const departure = bookingForm.querySelector('[data-departure]');
   const seats = bookingForm.querySelector('[data-seats]');
+  const login = bookingForm.querySelector('[data-booking-login]');
   const updateBooking = () => {
     const option = departure.selectedOptions[0];
+    if (!option) return;
     const free = Number(option.dataset.free);
     bookingForm.action = option.dataset.url;
     bookingForm.querySelector('[data-free-count]').textContent = free;
     seats.max = free;
-    const total = Number(option.dataset.price) * (Number(seats.value) || 1);
-    bookingForm.querySelector('[data-total]').textContent = new Intl.NumberFormat('ru-RU', {style: 'currency', currency: 'RUB', maximumFractionDigits: 0}).format(total);
+    const quantity = seats.valueAsNumber;
+    const total = Number(option.dataset.price) * (Number.isInteger(quantity) && quantity > 0 ? quantity : 1);
+    bookingForm.querySelector('[data-total]').textContent = new Intl.NumberFormat('ru-RU', {
+      style: 'currency', currency: 'RUB',
+      minimumFractionDigits: Number.isInteger(total) ? 0 : 2,
+      maximumFractionDigits: 2,
+    }).format(total);
+    if (login) {
+      const next = new URL(location.href);
+      next.searchParams.set('departure', option.value);
+      next.hash = 'booking-title';
+      const signIn = new URL(login.href);
+      signIn.searchParams.set('next', next.pathname + next.search + next.hash);
+      login.href = signIn.href;
+    }
     const submit = bookingForm.querySelector('button[type="submit"]');
     if (submit) {
       submit.disabled = free < 1;
